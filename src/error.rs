@@ -29,6 +29,9 @@ pub enum Error {
     /// Claim timeout cannot be represented as a positive millisecond duration.
     #[error("Invalid claim timeout")]
     InvalidClaimTimeout,
+    /// Deferral delay must be positive and no larger than i32::MAX seconds.
+    #[error("Invalid deferral delay")]
+    InvalidDeferralDelay,
     /// Scheduled timestamp is outside the supported millisecond range.
     #[error("Invalid schedule timestamp")]
     InvalidSchedule,

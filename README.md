@@ -365,3 +365,18 @@ hstore-based binaries. Shared extensions are deliberately not removed.
 `migrations()` exposes the historical chain; `extension_free_migrations()`
 exposes the fresh baseline plus subsequent migrations. Prefer `setup` which
 selects the correct history automatically.
+
+### Claim-fenced prerequisite deferral (experimental)
+
+`queries::defer_claim(executor, queue, worker, claim, delay)` reschedules an
+unperformed job without spending an attempt. This is useful when a circuit
+breaker is open or a prerequisite is not ready. It releases only a live claim,
+checks queue, worker, token and expiry, and retains the job identity, payload,
+metadata, prior result, maximum attempts and expiry. A delay must be positive;
+sub-millisecond delays round upward. A stale or expired claim returns false.
+
+Use this only before performing the task's external effect. A manual-persistence
+handler can execute the deferral in the same PostgreSQL transaction as its
+domain state change. It does not refresh the expiry or guarantee exactly-once
+external effects. Do not use it to evade failure retry limits. Normal failure
+retries still consume attempts. The operation needs no new schema migration.

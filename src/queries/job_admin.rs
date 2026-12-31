@@ -82,3 +82,56 @@ where
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM apalis.jobs WHERE job_type=$1 AND lock_by=$2 AND id=$3 AND claim_token=$4 AND status IN ('Queued','Running') AND (claim_expires_at IS NULL OR claim_expires_at>clock_timestamp()) AND (expires_at IS NULL OR expires_at>clock_timestamp()))")
         .bind(queue).bind(worker).bind(claim.task_id.to_string()).bind(&claim.claim_token.0).fetch_one(conn).await?)
 }
+
+/// Defer a live claim without consuming a retry attempt.
+///
+/// Use only when work has not been performed (for example, an open circuit
+/// breaker or a prerequisite that is not ready). This is not a failure retry
+/// and must not be used to acknowledge an external side effect. The original
+/// attempt budget, payload, metadata and expiry are unchanged. A stale,
+/// foreign, expired or already completed claim returns `false`.
+///
+/// Like the other claim-fenced operations, this accepts an existing database
+/// transaction so a caller can commit its own domain deferral atomically.
+/// Handlers using manual persistence should disable automatic result ACKs.
+pub async fn defer_claim<'e, E>(
+    conn: E,
+    queue: &str,
+    worker: &str,
+    claim: &super::ClaimedTask,
+    delay: std::time::Duration,
+) -> Result<bool, Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let millis = delay.as_nanos().div_ceil(1_000_000);
+    if millis == 0 || millis > i32::MAX as u128 * 1000 {
+        return Err(Error::InvalidDeferralDelay);
+    }
+    let millis = millis as i64;
+    Ok(sqlx::query(
+        "WITH locked AS (
+             SELECT id FROM apalis.jobs
+             WHERE job_type=$1 AND lock_by=$2 AND id=$3 AND claim_token=$4
+               AND status IN ('Queued','Running')
+             FOR UPDATE
+         )
+         UPDATE apalis.jobs AS jobs
+         SET status='Pending', run_at=clock_timestamp()+make_interval(secs=>$5::double precision/1000),
+             lock_by=NULL, lock_at=NULL, claim_token=NULL, claim_expires_at=NULL, done_at=NULL
+         FROM locked
+         WHERE jobs.id=locked.id AND jobs.claim_token=$4 AND jobs.lock_by=$2
+           AND jobs.job_type=$1 AND jobs.status IN ('Queued','Running')
+           AND jobs.attempts<jobs.max_attempts
+           AND (jobs.claim_expires_at IS NULL OR jobs.claim_expires_at>clock_timestamp())
+           AND (jobs.expires_at IS NULL OR jobs.expires_at>clock_timestamp())",
+    )
+    .bind(queue)
+    .bind(worker)
+    .bind(claim.task_id.to_string())
+    .bind(&claim.claim_token.0)
+    .bind(millis)
+    .execute(conn)
+    .await?
+    .rows_affected() == 1)
+}
