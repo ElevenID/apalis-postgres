@@ -85,4 +85,6 @@ normal = ["document-features"]
 # Temporary while the additive core persistence events are under upstream review.
 # Remove this patch when the corresponding apalis-core release is available.
 [patch.crates-io]
-apalis-core = { git = "https://github.com/ElevenID/apalis.git", rev = "38ffda5253dba1383300c0cf47a14e2e50413393" }
+apalis-core = { git = "https://github.com/ElevenID/apalis", rev = "9b02357d115d1f3c4175fb7edab03cef1f7c6c75" }
+apalis-workflow = { git = "https://github.com/ElevenID/apalis", rev = "9b02357d115d1f3c4175fb7edab03cef1f7c6c75" }
+apalis-codec = { git = "https://github.com/ElevenID/apalis", rev = "9b02357d115d1f3c4175fb7edab03cef1f7c6c75" }

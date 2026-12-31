@@ -365,3 +365,13 @@ hstore-based binaries. Shared extensions are deliberately not removed.
 `migrations()` exposes the historical chain; `extension_free_migrations()`
 exposes the fresh baseline plus subsequent migrations. Prefer `setup` which
 selects the correct history automatically.
+
+### Atomic workflow transitions (experimental fork capability)
+
+With result persistence enabled, workflow-generated successors are staged in the
+current claim. Successful acknowledgement and the successor insertions share a
+single PostgreSQL transaction. Stale or expired claims cannot publish children,
+and an insertion failure rolls back the parent update. Successor idempotency
+keys are scoped to the queue. External handler effects are still at-least-once;
+the capability does not provide cross-queue transactions or compensation.
+This branch requires the matching Apalis core and workflow revisions.
