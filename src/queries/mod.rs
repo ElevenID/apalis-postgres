@@ -495,6 +495,16 @@ mod claim_fencing_tests {
             .unwrap()
             .unwrap();
         assert_eq!(expired.job, b"redacted");
+        let read = sqlx::query_file_as!(
+            crate::from_row::PgTaskRow,
+            "queries/task/find_by_id.sql",
+            expired.id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(read.job.as_deref(), Some(b"redacted".as_slice()));
+
         let config = Config::default().queue(&queue).partition("p").batch_size(2);
         let fetched = fetch_next(&mut *tx, &config, &worker).await.unwrap();
         assert_eq!(

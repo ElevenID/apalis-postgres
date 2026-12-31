@@ -1,18 +1,13 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    job, id, job_type, status, attempts, max_attempts, run_at, last_result, lock_at, lock_by, done_at, priority, idempotency_key, metadata, claim_token, global_idempotency_key,\n    floor(extract(epoch FROM run_at) * 1000)::bigint AS run_at_ms\nFROM\n    apalis.jobs\nWHERE\n    id = $1\nLIMIT\n    1;\n",
+  "query": "SELECT\n    CASE WHEN expires_at <= statement_timestamp() AND status NOT IN ('Done', 'Killed') THEN COALESCE(expired_payload, ''::bytea) ELSE job END AS job,\n    id, job_type, status, attempts, max_attempts, run_at,\n    CASE WHEN expires_at <= statement_timestamp() AND status NOT IN ('Done', 'Killed') THEN NULL ELSE last_result END AS last_result, lock_at, lock_by, done_at, priority, idempotency_key, metadata, claim_token, global_idempotency_key,\n    floor(extract(epoch FROM run_at) * 1000)::bigint AS run_at_ms\nFROM\n    apalis.jobs\nWHERE\n    status = $1\n    AND job_type = $2\nORDER BY\n    done_at DESC,\n    run_at DESC\nLIMIT\n    $3 OFFSET $4\n",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
         "name": "job",
         "type_info": "Bytea",
-        "origin": {
-          "Table": {
-            "table": "apalis.jobs",
-            "name": "job"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 1,
@@ -84,12 +79,7 @@
         "ordinal": 7,
         "name": "last_result",
         "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "apalis.jobs",
-            "name": "last_result"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 8,
@@ -193,18 +183,21 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
       ]
     },
     "nullable": [
+      null,
       false,
       false,
       false,
       false,
       false,
       false,
-      false,
-      true,
+      null,
       true,
       true,
       true,
@@ -216,5 +209,5 @@
       null
     ]
   },
-  "hash": "01ad5a00c36aadbcc5f8289b97d005f41a87a2ba5e62c4712925de35ecb961ff"
+  "hash": "7174528565dda31ff06b21bc19a4c2d6d7dc99358d453e8281f48b28b8840185"
 }
