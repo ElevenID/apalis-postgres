@@ -26,6 +26,12 @@ pub enum Error {
     /// A claimed task was returned without its fencing token.
     #[error("Missing claim token")]
     MissingClaimToken,
+    /// Claim timeout cannot be represented as a positive millisecond duration.
+    #[error("Invalid claim timeout")]
+    InvalidClaimTimeout,
+    /// Scheduled timestamp is outside the supported millisecond range.
+    #[error("Invalid schedule timestamp")]
+    InvalidSchedule,
     /// Worker was removed in the database
     #[error("WorkerOutOfSync")]
     WorkerOutOfSync,

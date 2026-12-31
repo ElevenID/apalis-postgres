@@ -22,13 +22,14 @@ mod lock_task;
 mod metrics;
 mod reenqueue_orphaned;
 mod register_worker;
+mod retry_exhausted;
 mod wait_for;
 
 pub use crate::queries::{
     fetch_next::fetch_next, handle_result::ClaimedResult, handle_result::Payload as ResultPayload,
     handle_result::handle_results, keep_alive::keep_alive, lock_task::lock_tasks,
     reenqueue_orphaned::reenqueue_abandoned, reenqueue_orphaned::reenqueue_orphaned,
-    register_worker::register_worker,
+    register_worker::register_worker, retry_exhausted::retry_exhausted,
 };
 pub use crate::sink::push_tasks;
 
@@ -156,6 +157,289 @@ mod claim_fencing_tests {
                 .await
                 .unwrap();
         assert_eq!(state, ("Done".into(), None, 2));
+        tx.rollback().await.unwrap();
+    }
+    #[tokio::test]
+    async fn concurrent_claims_and_individual_deadlines() {
+        use std::time::Duration;
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let queue = format!("leases-{}", ulid::Ulid::generate());
+        let first_worker = WorkerContext::new(&format!("{queue}-a"));
+        let second_worker = WorkerContext::new(&format!("{queue}-b"));
+        let config = Config::default()
+            .queue(&queue)
+            .batch_size(1)
+            .claim_timeout(Duration::from_secs(60));
+        let mut tx = pool.begin().await.unwrap();
+        for worker in [&first_worker, &second_worker] {
+            sqlx::query("INSERT INTO apalis.workers (id, worker_type, storage_name) VALUES ($1,$2,'postgres')")
+                .bind(worker.name()).bind(&queue).execute(&mut *tx).await.unwrap();
+        }
+        push_tasks(
+            &mut *tx,
+            &queue,
+            vec![
+                TaskBuilder::new(vec![1])
+                    .run_at_timestamp(0)
+                    .max_attempts(2)
+                    .build(),
+                TaskBuilder::new(vec![2])
+                    .run_at_timestamp(0)
+                    .max_attempts(2)
+                    .build(),
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // Hold locks concurrently in separate transactions, proving SKIP LOCKED
+        // returns two different jobs rather than handing out duplicate claims.
+        let mut a = pool.begin().await.unwrap();
+        let mut b = pool.begin().await.unwrap();
+        let one = claim(&fetch_next(&mut *a, &config, &first_worker).await.unwrap()[0]);
+        let two = claim(&fetch_next(&mut *b, &config, &second_worker).await.unwrap()[0]);
+        assert_ne!(one.task_id, two.task_id);
+        a.commit().await.unwrap();
+        b.commit().await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        // Only one claim expires. Both workers still have recent heartbeats.
+        sqlx::query("UPDATE apalis.jobs SET claim_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+            .bind(one.task_id.to_string()).execute(&mut *conn).await.unwrap();
+        assert_eq!(
+            lock_tasks(&mut *conn, &[one.clone()], first_worker.name())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            handle_results(&mut *conn, &[result(&one, 1)], first_worker.name())
+                .await
+                .unwrap(),
+            0
+        );
+        let again = claim(
+            &fetch_next(&mut *conn, &config, &first_worker)
+                .await
+                .unwrap()[0],
+        );
+        assert_eq!(again.task_id, one.task_id);
+        assert_ne!(again.claim_token, one.claim_token);
+        assert_eq!(
+            handle_results(&mut *conn, &[result(&one, 1)], first_worker.name())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            handle_results(&mut *conn, &[result(&two, 1)], second_worker.name())
+                .await
+                .unwrap(),
+            1
+        );
+        sqlx::query("UPDATE apalis.jobs SET claim_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+            .bind(again.task_id.to_string()).execute(&mut *conn).await.unwrap();
+        assert!(
+            fetch_next(&mut *conn, &Config::default().queue(&queue), &first_worker)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let state: (String, i32, bool) = sqlx::query_as(
+            "SELECT status, attempts, claim_expires_at IS NULL FROM apalis.jobs WHERE id=$1",
+        )
+        .bind(again.task_id.to_string())
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(state, ("Failed".to_owned(), 2, true));
+        sqlx::query("DELETE FROM apalis.jobs WHERE job_type=$1")
+            .bind(&queue)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM apalis.workers WHERE worker_type=$1")
+            .bind(&queue)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn millisecond_schedule_and_retry() {
+        use crate::RunAtMillis;
+        use apalis_core::error::RetryAfterError;
+        use std::time::Duration;
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let queue = format!("ms-{}", ulid::Ulid::generate());
+        let worker = WorkerContext::new(&queue);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO apalis.workers (id, worker_type, storage_name) VALUES ($1,$1,'postgres')",
+        )
+        .bind(&queue)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let now: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let schedule = now as u64 + 60_123;
+        push_tasks(
+            &mut *tx,
+            &queue,
+            vec![
+                TaskBuilder::new(vec![1])
+                    .data(RunAtMillis(schedule))
+                    .priority(100)
+                    .build(),
+                TaskBuilder::new(vec![2])
+                    .data(RunAtMillis(1_001))
+                    .max_attempts(2)
+                    .build(),
+            ],
+        )
+        .await
+        .unwrap();
+        let exact: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM run_at)*1000)::bigint FROM apalis.jobs WHERE job_type=$1 AND priority=100")
+            .bind(&queue).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(exact as u64, schedule);
+        let config = Config::default().queue(&queue).batch_size(1);
+        let fetched = fetch_next(&mut *tx, &config, &worker).await.unwrap();
+        assert_eq!(fetched[0].args, vec![2]);
+        assert_eq!(
+            fetched[0].ctx().data().get::<RunAtMillis>(),
+            Some(&RunAtMillis(1001))
+        );
+        let mut failed = result(&claim(&fetched[0]), 1);
+        failed.result.status = Status::Failed;
+        failed.result.result =
+            Err(RetryAfterError::new("temporary", Duration::from_millis(250)).to_string());
+        let before: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            handle_results(&mut *tx, &[failed], &queue).await.unwrap(),
+            1
+        );
+        let after: i64 =
+            sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let retry: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM run_at)*1000)::bigint FROM apalis.jobs WHERE job_type=$1 AND priority=0")
+            .bind(&queue).fetch_one(&mut *tx).await.unwrap();
+        assert!((before + 250..=after + 250).contains(&retry));
+        assert!(
+            fetch_next(&mut *tx, &config, &worker)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.rollback().await.unwrap();
+    }
+    #[tokio::test]
+    async fn global_idempotency_and_exhausted_replay() {
+        use crate::GlobalIdempotencyKey;
+        use sqlx::Acquire;
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let queue = format!("global-{}", ulid::Ulid::generate());
+        let other = format!("{queue}-other");
+        let worker = WorkerContext::new(&queue);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO apalis.workers (id, worker_type, storage_name) VALUES ($1,$1,'postgres')",
+        )
+        .bind(&queue)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let task = || {
+            TaskBuilder::new(vec![42])
+                .data(GlobalIdempotencyKey(queue.clone()))
+                .run_at_timestamp(0)
+                .max_attempts(1)
+                .build()
+        };
+        push_tasks(&mut *tx, &queue, vec![task()]).await.unwrap();
+        let mut savepoint = tx.begin().await.unwrap();
+        let err = push_tasks(&mut *savepoint, &other, vec![task()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Database(ref error) if error.as_database_error().is_some_and(|db| db.code().as_deref()==Some("23505")))
+        );
+        savepoint.rollback().await.unwrap();
+        let config = Config::default().queue(&queue).batch_size(1);
+        let fetched = fetch_next(&mut *tx, &config, &worker).await.unwrap();
+        assert_eq!(
+            fetched[0].ctx().data().get::<GlobalIdempotencyKey>(),
+            Some(&GlobalIdempotencyKey(queue.clone()))
+        );
+        let first = claim(&fetched[0]);
+        assert!(
+            !retry_exhausted(&mut *tx, &queue, &first.task_id)
+                .await
+                .unwrap()
+        );
+        let mut failed = result(&first, 1);
+        failed.result.status = Status::Failed;
+        failed.result.result = Err("failed once".into());
+        assert_eq!(
+            handle_results(&mut *tx, &[failed], &queue).await.unwrap(),
+            1
+        );
+        assert!(
+            !retry_exhausted(&mut *tx, &other, &first.task_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            retry_exhausted(&mut *tx, &queue, &first.task_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !retry_exhausted(&mut *tx, &queue, &first.task_id)
+                .await
+                .unwrap()
+        );
+        let fetched = fetch_next(&mut *tx, &config, &worker).await.unwrap();
+        let second = claim(&fetched[0]);
+        assert_eq!(first.task_id, second.task_id);
+        assert_ne!(first.claim_token, second.claim_token);
+        assert_eq!(fetched[0].args, vec![42]);
+        assert_eq!(
+            handle_results(&mut *tx, &[result(&first, 1)], &queue)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            handle_results(&mut *tx, &[result(&second, 1)], &queue)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            !retry_exhausted(&mut *tx, &queue, &second.task_id)
+                .await
+                .unwrap()
+        );
         tx.rollback().await.unwrap();
     }
 }

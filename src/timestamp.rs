@@ -69,3 +69,9 @@ impl Timestamp {
         Timestamp(now.as_secs())
     }
 }
+
+/// Exact Unix millisecond timestamp for a PostgreSQL task's earliest execution.
+/// Attach as task data with `TaskBuilder::data`. Overrides the seconds-based
+/// core task timestamp on enqueue and is restored on retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAtMillis(pub u64);

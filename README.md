@@ -318,3 +318,22 @@ current token by task ID. Stop all old workers before applying the claim-token
 schema migration and restart only upgraded workers; mixed old/new consumers
 are not supported. The migration makes previously in-flight jobs available
 again, so they may be delivered again.
+
+### Optional claim leases and queue controls (ElevenID fork)
+
+`Config::claim_timeout(Duration)` persists a deadline on each claim.
+Expiry includes time spent queued, not just handler execution. Fetching work
+recovers expired claims even when their workers remain healthy; expired
+claims consume an attempt, and late locks and acknowledgements are rejected.
+Use a timeout longer than normal processing and queue residence. This does
+not make external side effects exactly-once; keep handlers idempotent.
+
+Attach `RunAtMillis(epoch_millis)` through `TaskBuilder::data` for exact
+millisecond scheduling. Retry-after delays now round up to milliseconds.
+Native claims are ordered by priority, scheduled time and task ID.
+
+Attach `GlobalIdempotencyKey(String)` through task data for a key unique
+across queues. Existing queue-local keys are unchanged. A key is released
+when its job is deleted. `queries::retry_exhausted` requeues only an exhausted
+failed task of the specified queue, retaining the original payload and keys.
+Apply migrations with all older workers stopped.

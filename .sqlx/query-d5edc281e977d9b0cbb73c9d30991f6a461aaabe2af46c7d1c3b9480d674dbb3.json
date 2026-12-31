@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n    *\nFROM\n    apalis.get_jobs($1, $2, $3)\n",
+  "query": "SELECT\n    job, id, job_type, status, attempts, max_attempts, run_at, last_result, lock_at, lock_by, done_at, priority, idempotency_key, metadata, claim_token, global_idempotency_key,\n    floor(extract(epoch FROM run_at) * 1000)::bigint AS run_at_ms\nFROM\n    apalis.get_jobs($1, $2, $3, $4)\n",
   "describe": {
     "columns": [
       {
@@ -97,13 +97,26 @@
         "name": "claim_token",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "global_idempotency_key",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "run_at_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
         "Text",
         "Text",
-        "Int4"
+        "Int4",
+        "Int8"
       ]
     },
     "nullable": [
@@ -121,8 +134,10 @@
       null,
       null,
       null,
+      null,
+      null,
       null
     ]
   },
-  "hash": "fc3801ddf6016402eb1ab46da4e6d733992fd5b98269ad25c25dc9e9d7a1db0a"
+  "hash": "d5edc281e977d9b0cbb73c9d30991f6a461aaabe2af46c7d1c3b9480d674dbb3"
 }

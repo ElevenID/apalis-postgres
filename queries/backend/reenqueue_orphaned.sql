@@ -17,10 +17,11 @@ WITH stale AS (
 UPDATE
     apalis.jobs
 SET
-    status = 'Pending',
-    done_at = NULL,
+    status = CASE WHEN apalis.jobs.claim_expires_at IS NULL THEN 'Pending' ELSE 'Failed' END,
+    done_at = CASE WHEN apalis.jobs.claim_expires_at IS NOT NULL THEN statement_timestamp() ELSE NULL END,
     lock_by = NULL,
     claim_token = NULL,
+    claim_expires_at = NULL,
     lock_at = NULL,
     attempts = attempts + 1,
     last_result = '{"Err": "Re-enqueued due to worker heartbeat timeout."}'

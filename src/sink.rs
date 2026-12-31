@@ -6,7 +6,12 @@ use std::{
 };
 use ulid::Ulid;
 
-use crate::{PgTask, backend::PostgresStorage, error::Error, timestamp::Timestamp};
+use crate::{
+    GlobalIdempotencyKey, PgTask,
+    backend::PostgresStorage,
+    error::Error,
+    timestamp::{RunAtMillis, Timestamp},
+};
 
 /// Push a batch of tasks to the database
 pub fn push_tasks<E>(
@@ -25,6 +30,7 @@ where
     let mut max_attempts_vec = Vec::new();
     let mut metadata = Vec::new();
     let mut idempotency_key: Vec<Option<String>> = Vec::new();
+    let mut global_idempotency_keys: Vec<Option<String>> = Vec::new();
     let now = Timestamp::now();
     for task in buffer {
         ids.push(
@@ -33,7 +39,18 @@ where
                 .unwrap_or(Ulid::generate().to_string()),
         );
 
-        run_ats.push(task.run_at().map(|f| f as i64).unwrap_or(now.0 as i64));
+        let run_at_ms = task
+            .ctx()
+            .data()
+            .get::<RunAtMillis>()
+            .map(|t| t.0)
+            .or_else(|| task.run_at().unwrap_or(now.0).checked_mul(1000));
+        // PostgreSQL supports a wider range; constrain the epoch to year 9999
+        // to retain millisecond precision through to_timestamp(double precision).
+        let Some(run_at_ms) = run_at_ms.filter(|&ms| ms <= 253_402_300_799_999) else {
+            return futures::future::ready(Err(Error::InvalidSchedule)).boxed();
+        };
+        run_ats.push(run_at_ms as i64);
         priorities.push(task.priority().map(|f| f as i32).unwrap_or_default());
         max_attempts_vec.push(task.max_attempts().map(|f| f as i32).unwrap_or(25));
         metadata.push(PgHstore(
@@ -45,6 +62,12 @@ where
                 .collect(),
         ));
         idempotency_key.push(task.idempotency_key().map(|a| a.to_owned()));
+        global_idempotency_keys.push(
+            task.ctx()
+                .data()
+                .get::<GlobalIdempotencyKey>()
+                .map(|key| key.0.clone()),
+        );
         job_data.push(task.args);
     }
 
@@ -57,7 +80,8 @@ where
         &run_ats,
         &priorities,
         &metadata,
-        &idempotency_key as &[Option<String>]
+        &idempotency_key as &[Option<String>],
+        &global_idempotency_keys as &[Option<String>]
     )
     .execute(conn)
     .map_ok(|_| ())

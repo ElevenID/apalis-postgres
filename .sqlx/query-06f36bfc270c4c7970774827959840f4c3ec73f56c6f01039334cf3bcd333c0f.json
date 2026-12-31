@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS (\n    SELECT id FROM apalis.jobs\n    WHERE job_type = $1 AND status IN ('Queued', 'Running')\n        AND claim_expires_at <= statement_timestamp()\n    ORDER BY claim_expires_at, id\n    LIMIT $2 FOR UPDATE SKIP LOCKED\n)\nUPDATE apalis.jobs j\nSET status = 'Failed', done_at = statement_timestamp(), lock_by = NULL,\n    claim_token = NULL, claim_expires_at = NULL, lock_at = NULL,\n    attempts = attempts + 1,\n    last_result = '{\"Err\": \"Re-enqueued due to claim lease expiry.\"}'::jsonb\nFROM expired WHERE j.id = expired.id;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "06f36bfc270c4c7970774827959840f4c3ec73f56c6f01039334cf3bcd333c0f"
+}
