@@ -34,7 +34,9 @@ pub use crate::queries::{
     register_worker::register_worker, retry_exhausted::retry_exhausted,
 };
 pub use crate::sink::push_tasks;
-pub use job_admin::{JobRecord, cleanup_terminal, find_global, list_exhausted, list_history};
+pub use job_admin::{
+    JobRecord, claim_is_current, cleanup_terminal, find_global, list_exhausted, list_history,
+};
 pub use scrub_expired::scrub_expired;
 
 #[cfg(test)]
@@ -508,10 +510,20 @@ mod claim_fencing_tests {
             .unwrap();
         assert_eq!(expired.status, "Killed");
         assert_eq!(expired.job, b"redacted");
+        assert!(
+            claim_is_current(&mut *tx, &queue, worker.name(), &claim(&fetched[0]))
+                .await
+                .unwrap()
+        );
         let mut failure = result(&claim(&fetched[0]), 1);
         failure.result.status = Status::Failed;
         failure.result.result = Err("bad".into());
         handle_results(&mut *tx, &[failure], &queue).await.unwrap();
+        assert!(
+            !claim_is_current(&mut *tx, &queue, worker.name(), &claim(&fetched[0]))
+                .await
+                .unwrap()
+        );
         assert_eq!(list_exhausted(&mut *tx, &queue, 10).await.unwrap().len(), 1);
         assert_eq!(
             list_history(&mut *tx, &queue, None, 10)

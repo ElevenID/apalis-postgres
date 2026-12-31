@@ -67,3 +67,18 @@ where
     Ok(sqlx::query("DELETE FROM apalis.jobs WHERE job_type=$1 AND done_at < to_timestamp($2::double precision/1000) AND claim_token IS NULL AND (status IN ('Done','Killed') OR (status='Failed' AND attempts>=max_attempts))")
         .bind(queue).bind(before_ms).execute(conn).await?.rows_affected())
 }
+
+/// Check the current claim immediately before an external side effect.
+/// This is a point-in-time check, not an exactly-once guarantee.
+pub async fn claim_is_current<'e, E>(
+    conn: E,
+    queue: &str,
+    worker: &str,
+    claim: &super::ClaimedTask,
+) -> Result<bool, Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM apalis.jobs WHERE job_type=$1 AND lock_by=$2 AND id=$3 AND claim_token=$4 AND status IN ('Queued','Running') AND (claim_expires_at IS NULL OR claim_expires_at>clock_timestamp()) AND (expires_at IS NULL OR expires_at>clock_timestamp()))")
+        .bind(queue).bind(worker).bind(claim.task_id.to_string()).bind(&claim.claim_token.0).fetch_one(conn).await?)
+}
