@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH stale AS (\n    SELECT\n        jobs.id\n    FROM\n        apalis.jobs\n        INNER JOIN apalis.workers ON jobs.lock_by = workers.id\n    WHERE\n        (\n            jobs.status = 'Running'\n            OR jobs.status = 'Queued'\n        )\n        AND NOW() - workers.last_seen >= $1\n        AND workers.worker_type = $2 FOR\n    UPDATE\n        OF jobs SKIP LOCKED\n)\nUPDATE\n    apalis.jobs\nSET\n    status = CASE WHEN apalis.jobs.claim_expires_at IS NULL THEN 'Pending' ELSE 'Failed' END,\n    done_at = CASE WHEN apalis.jobs.claim_expires_at IS NOT NULL THEN statement_timestamp() ELSE NULL END,\n    lock_by = NULL,\n    claim_token = NULL,\n    claim_expires_at = NULL,\n    lock_at = NULL,\n    attempts = attempts + 1,\n    last_result = '{\"Err\": \"Re-enqueued due to worker heartbeat timeout.\"}'\nFROM\n    stale\nWHERE\n    apalis.jobs.id = stale.id;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Interval",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f2cb4932986695c7946b1889674c40c13990926d5f4a89e75d90bb967cac5458"
+}

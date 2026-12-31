@@ -10,7 +10,11 @@ use apalis_core::task::{
 use sqlx::postgres::types::PgHstore;
 use ulid::Ulid;
 
-use crate::{PgTask, error::Error, timestamp::Timestamp};
+use crate::{
+    GlobalIdempotencyKey, PgTask,
+    error::Error,
+    timestamp::{RunAtMillis, Timestamp},
+};
 
 #[derive(Debug)]
 pub struct PgTaskRow {
@@ -30,6 +34,8 @@ pub struct PgTaskRow {
     pub idempotency_key: Option<String>,
     pub metadata: Option<PgHstore>,
     pub claim_token: Option<String>,
+    pub global_idempotency_key: Option<String>,
+    pub run_at_ms: Option<i64>,
 }
 
 impl TryInto<PgTask<Vec<u8>>> for PgTaskRow {
@@ -92,6 +98,12 @@ impl TryInto<PgTask<Vec<u8>>> for PgTaskRow {
             task = task.idempotency_key(idempotency_key);
         }
 
+        if let Some(ms) = self.run_at_ms.and_then(|ms| u64::try_from(ms).ok()) {
+            task = task.data(RunAtMillis(ms));
+        }
+        if let Some(key) = self.global_idempotency_key {
+            task = task.data(GlobalIdempotencyKey(key));
+        }
         if let Some(token) = self.claim_token {
             task = task.data(ClaimToken(token));
         }

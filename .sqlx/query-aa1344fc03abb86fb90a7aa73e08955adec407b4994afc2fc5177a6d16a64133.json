@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE\n    apalis.jobs\nSET\n    status = CASE WHEN apalis.jobs.claim_expires_at IS NULL THEN 'Pending' ELSE 'Failed' END,\n    done_at = CASE WHEN apalis.jobs.claim_expires_at IS NOT NULL THEN statement_timestamp() ELSE NULL END,\n    lock_by = NULL,\n    claim_token = NULL,\n    claim_expires_at = NULL,\n    lock_at = NULL,\n    attempts = attempts + 1,\n    last_result = '{\"Err\": \"Re-enqueued due to worker shutdown\"}' :: jsonb\nFROM\n    apalis.workers, jsonb_array_elements($3::jsonb) AS claim\nWHERE\n    apalis.jobs.lock_by = apalis.workers.id\n    AND (apalis.jobs.status = 'Queued' OR apalis.jobs.status = 'Running')\n    AND apalis.workers.worker_type = $1\n    AND apalis.workers.id = $2\n    AND apalis.jobs.id = claim ->> 'task_id'\n    AND apalis.jobs.claim_token = claim ->> 'claim_token';\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aa1344fc03abb86fb90a7aa73e08955adec407b4994afc2fc5177a6d16a64133"
+}

@@ -34,6 +34,11 @@ pub struct Config {
     #[serde(default = "default_missed_heartbeats")]
     pub missed_heartbeats: usize,
 
+    /// Optional maximum duration of an individual claim, including queued time.
+    /// By default only worker heartbeat recovery is used.
+    #[serde(default)]
+    pub claim_timeout: Option<Duration>,
+
     /// The queue from which jobs are consumed.
     pub queue: Queue,
 
@@ -55,6 +60,7 @@ impl Default for Config {
             batch_size: 10,
             heartbeat_interval: Duration::from_secs(30),
             missed_heartbeats: 10,
+            claim_timeout: None,
             queue: Queue::from("default"),
             database_url: None,
             lock_tasks: true,
@@ -125,6 +131,14 @@ impl Config {
     #[must_use]
     pub fn heartbeat_interval(mut self, interval: Duration) -> Self {
         self.heartbeat_interval = interval;
+        self
+    }
+
+    /// Sets an optional per-claim deadline, independent of worker heartbeat.
+    /// A late acknowledgement is rejected and an expired claim consumes an attempt.
+    #[must_use]
+    pub fn claim_timeout(mut self, timeout: Duration) -> Self {
+        self.claim_timeout = Some(timeout);
         self
     }
 

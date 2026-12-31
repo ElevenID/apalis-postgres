@@ -17,12 +17,35 @@ where
     let buffer_size = config.batch_size as i32;
     let worker = worker.name();
 
+    let lease_ms = config
+        .claim_timeout
+        .map(|timeout| {
+            let millis = timeout.as_millis();
+            let millis = millis + u128::from(timeout.subsec_nanos() % 1_000_000 != 0);
+            // Bound the interval, avoiding timestamp overflow and zero-length claims.
+            if millis == 0 || millis > i32::MAX as u128 * 1000 {
+                return Err(Error::InvalidClaimTimeout);
+            }
+            Ok(millis as i64)
+        })
+        .transpose()?;
+    // Recover expired claims even when this worker has no lease configured:
+    // the deadline is persisted on the individual job, not on this worker.
+    sqlx::query_file!(
+        "queries/backend/reenqueue_expired.sql",
+        job_type,
+        buffer_size as i64
+    )
+    .execute(&mut *conn)
+    .await?;
+
     sqlx::query_file_as!(
         PgTaskRow,
         "queries/task/fetch_next.sql",
         worker,
         job_type,
-        buffer_size
+        buffer_size,
+        lease_ms
     )
     .fetch_all(conn)
     .await?

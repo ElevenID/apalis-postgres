@@ -13,15 +13,15 @@ pub type Payload = TaskResult<serde_json::Value>;
 /// Parse the Apalis 1.2 RetryAfterError display format, as Redis 1.2 does.
 /// Require the outer wrapper and use the last duration delimiter because the
 /// source error can itself contain one. Rust Duration Debug emits s/ms/µs/ns.
-/// Convert to seconds and round upward with floating-point arithmetic, like Redis.
+/// Convert to milliseconds and round upward so a retry is never scheduled early.
 /// Malformed, unsupported, or oversized delays fall back to ordinary retries.
 /// Limit delays to i32::MAX seconds (about 68 years) to keep PostgreSQL interval
 /// and timestamp arithmetic bounded, including for untrusted error strings.
-fn retry_delay_seconds(error: &str) -> Option<i32> {
+fn retry_delay_millis(error: &str) -> Option<i64> {
     let wrapped = error.strip_prefix("RetryAfterError: ")?;
     let (_, duration) = wrapped.rsplit_once(", duration: ")?;
 
-    let (amount, factor) = [("ms", 1e-3), ("µs", 1e-6), ("ns", 1e-9), ("s", 1.0)]
+    let (amount, factor) = [("ms", 1.0), ("µs", 1e-3), ("ns", 1e-6), ("s", 1000.0)]
         .into_iter()
         .find_map(|(unit, factor)| duration.strip_suffix(unit).map(|n| (n, factor)))?;
     // Match Redis's decimal syntax; f64 parsing rejects malformed dot sequences.
@@ -29,12 +29,12 @@ fn retry_delay_seconds(error: &str) -> Option<i32> {
         return None;
     }
 
-    let seconds = (amount.parse::<f64>().ok()? * factor).ceil();
-    if !seconds.is_finite() || seconds < 0.0 || seconds > f64::from(i32::MAX) {
+    let millis = (amount.parse::<f64>().ok()? * factor).ceil();
+    if !millis.is_finite() || millis < 0.0 || millis > f64::from(i32::MAX) * 1000.0 {
         return None;
     }
 
-    Some(seconds as i32)
+    Some(millis as i64)
 }
 
 /// An acknowledgement for the specific claim that produced the result.
@@ -60,7 +60,7 @@ where
         #[serde(flatten)]
         payload: &'a Payload,
         claim_token: &'a ClaimToken,
-        retry_delay_seconds: Option<i32>,
+        retry_delay_millis: Option<i64>,
     }
 
     let acknowledgements = results
@@ -68,13 +68,13 @@ where
         .map(|claimed| Acknowledgement {
             payload: &claimed.result,
             claim_token: &claimed.claim_token,
-            retry_delay_seconds: if claimed.result.status == Status::Failed {
+            retry_delay_millis: if claimed.result.status == Status::Failed {
                 claimed
                     .result
                     .result
                     .as_ref()
                     .err()
-                    .and_then(|error| retry_delay_seconds(error))
+                    .and_then(|error| retry_delay_millis(error))
             } else {
                 None
             },
@@ -91,7 +91,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::retry_delay_seconds;
+    use super::retry_delay_millis;
     use apalis_core::error::RetryAfterError;
     use std::time::Duration;
 
@@ -99,19 +99,22 @@ mod tests {
     fn parses_actual_retry_after_errors_and_rounds_up() {
         for (duration, seconds) in [
             (Duration::ZERO, 0),
-            (Duration::from_secs(4), 4),
-            (Duration::from_millis(1500), 2),
+            (Duration::from_secs(4), 4000),
+            (Duration::from_millis(1500), 1500),
             (Duration::from_millis(1), 1),
-            (Duration::from_micros(1500), 1),
+            (Duration::from_micros(1500), 2),
             (Duration::from_micros(1), 1),
             (Duration::from_nanos(1), 1),
-            (Duration::from_nanos(999_999_999), 1),
-            (Duration::new(1, 1), 2),
-            (Duration::from_secs(i32::MAX as u64), i32::MAX),
+            (Duration::from_nanos(999_999_999), 1000),
+            (Duration::new(1, 1), 1001),
+            (
+                Duration::from_secs(i32::MAX as u64),
+                i64::from(i32::MAX) * 1000,
+            ),
         ] {
             let error = RetryAfterError::new("source, duration: 999s", duration);
             assert_eq!(
-                retry_delay_seconds(&error.to_string()),
+                retry_delay_millis(&error.to_string()),
                 Some(seconds),
                 "{error}"
             );
@@ -121,14 +124,14 @@ mod tests {
     #[test]
     fn matches_redis_decimal_parsing_and_float_rounding() {
         for (amount, expected) in [
-            (".5s", 1),
-            ("1.s", 1),
+            (".5s", 500),
+            ("1.s", 1000),
             ("0.0000000001s", 1),
             // Like Redis, f64 can lose tiny fractions of very large delays.
-            ("1000000000.000000001s", 1_000_000_000),
+            ("1000000000.000000001s", 1_000_000_000_000),
         ] {
             let error = format!("RetryAfterError: source, duration: {amount}");
-            assert_eq!(retry_delay_seconds(&error), Some(expected), "{error}");
+            assert_eq!(retry_delay_millis(&error), Some(expected), "{error}");
         }
     }
 
@@ -154,7 +157,7 @@ mod tests {
             "RetryAfterError: source, duration: 340282366920938463463374607431768211455.0s",
             "RetryAfterError: source, duration: 999999999999999999999999999999999999999999999999s",
         ] {
-            assert_eq!(retry_delay_seconds(error), None, "{error}");
+            assert_eq!(retry_delay_millis(error), None, "{error}");
         }
     }
 }

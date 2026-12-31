@@ -25,6 +25,13 @@ mod timestamp;
 pub use config::Config;
 pub use error::Error;
 pub use pubsub::{InsertEvent, Pubsub};
+pub use timestamp::RunAtMillis;
+
+/// Optional idempotency key unique across all queues in this database.
+/// Attach with `TaskBuilder::data`. Queue-local keys remain independent.
+/// Deleting the job releases its key, just like queue-local idempotency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalIdempotencyKey(pub String);
 
 /// An alias for [Task], specialized for Postgres.
 pub type PgTask<Args = Vec<u8>> = Task<Args>;
