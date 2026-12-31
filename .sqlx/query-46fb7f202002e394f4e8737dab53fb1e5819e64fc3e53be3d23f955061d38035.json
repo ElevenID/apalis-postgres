@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE apalis.jobs AS jobs\nSET status = 'Running', lock_at = now()\nFROM jsonb_array_elements($1::jsonb) AS claim\nWHERE jobs.id = claim ->> 'task_id'\n    AND jobs.claim_token = claim ->> 'claim_token'\n    AND jobs.lock_by = $2\n    AND jobs.status = 'Queued'\n    AND (jobs.claim_expires_at IS NULL OR jobs.claim_expires_at > clock_timestamp())\n    AND (jobs.expires_at IS NULL OR jobs.expires_at > clock_timestamp());\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "46fb7f202002e394f4e8737dab53fb1e5819e64fc3e53be3d23f955061d38035"
+}

@@ -33,6 +33,19 @@ pub use timestamp::RunAtMillis;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalIdempotencyKey(pub String);
 
+/// Optional enqueue-time routing, stable ordering and retention controls.
+#[derive(Debug, Clone, Default)]
+pub struct DeliveryOptions {
+    /// Exact partition selected by a worker; unfiltered workers see all partitions.
+    pub partition: Option<String>,
+    /// Lexicographic ordering key after priority, before due time and native ID.
+    pub order_key: Option<String>,
+    /// Absolute Unix millisecond time after which unfinished work is no longer eligible.
+    pub expires_at_ms: Option<u64>,
+    /// Replacement bytes on expiry; defaults to an empty payload.
+    pub expired_payload: Option<Vec<u8>>,
+}
+
 /// An alias for [Task], specialized for Postgres.
 pub type PgTask<Args = Vec<u8>> = Task<Args>;
 /// An alias for [TaskId] using [TaskId::Ulid], specialized for Postgres.

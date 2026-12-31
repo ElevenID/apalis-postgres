@@ -5,4 +5,5 @@ WHERE jobs.id = claim ->> 'task_id'
     AND jobs.claim_token = claim ->> 'claim_token'
     AND jobs.lock_by = $2
     AND jobs.status = 'Queued'
-    AND (jobs.claim_expires_at IS NULL OR jobs.claim_expires_at > clock_timestamp());
+    AND (jobs.claim_expires_at IS NULL OR jobs.claim_expires_at > clock_timestamp())
+    AND (jobs.expires_at IS NULL OR jobs.expires_at > clock_timestamp());

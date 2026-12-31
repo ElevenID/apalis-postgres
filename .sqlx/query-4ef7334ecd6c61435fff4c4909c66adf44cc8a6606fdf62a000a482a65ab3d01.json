@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE apalis.jobs\nSET status = 'Pending', attempts = 0, run_at = statement_timestamp(),\n    done_at = NULL, last_result = NULL, lock_by = NULL,\n    lock_at = NULL, claim_token = NULL, claim_expires_at = NULL\nWHERE job_type = $1 AND id = $2 AND status = 'Failed'\n    AND attempts >= max_attempts AND claim_token IS NULL\n    AND (expires_at IS NULL OR expires_at > statement_timestamp());\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ef7334ecd6c61435fff4c4909c66adf44cc8a6606fdf62a000a482a65ab3d01"
+}

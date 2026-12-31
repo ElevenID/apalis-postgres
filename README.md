@@ -337,3 +337,16 @@ across queues. Existing queue-local keys are unchanged. A key is released
 when its job is deleted. `queries::retry_exhausted` requeues only an exhausted
 failed task of the specified queue, retaining the original payload and keys.
 Apply migrations with all older workers stopped.
+
+### Optional routing and payload expiry
+
+Task data `DeliveryOptions` sets an exact partition, a lexicographic order key
+(sorted after priority), an absolute millisecond expiry and optional replacement
+bytes. `Config::partition` selects one partition; the default selects all.
+Unfinished expired jobs are excluded from claims and fenced from completion.
+The worker's fetch path scrubs expired jobs in bounded batches, or administrators
+may call `queries::scrub_expired` explicitly. Completed jobs are retained until
+terminal cleanup. Expiry cannot revoke bytes already read by a handler, so a
+handler must independently check time-sensitive domain policy before external
+side effects. Admin queries provide global-key lookup, exhausted failures,
+metadata-filtered history and terminal cleanup without exposing claim tokens.
