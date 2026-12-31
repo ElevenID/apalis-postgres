@@ -1,6 +1,6 @@
 //! Queue-scoped administration, independent of worker context.
 use crate::Error;
-use sqlx::{Executor, Postgres, postgres::types::PgHstore};
+use sqlx::{Executor, Postgres};
 
 /// Native inspection record. Active claim credentials are deliberately omitted.
 #[derive(Debug, sqlx::FromRow)]
@@ -11,7 +11,7 @@ pub struct JobRecord {
     pub attempts: i32,
     pub max_attempts: i32,
     pub job: Vec<u8>,
-    pub metadata: Option<PgHstore>,
+    pub metadata: Option<serde_json::Value>,
     pub last_result: Option<serde_json::Value>,
     pub done_at_ms: Option<i64>,
 }
@@ -55,7 +55,7 @@ where
     E: Executor<'e, Database = Postgres>,
 {
     let (key, value) = filter.map_or((None, None), |(k, v)| (Some(k), Some(v)));
-    Ok(sqlx::query_as::<_,JobRecord>(record!("WHERE job_type=$1 AND ($2::text IS NULL OR metadata -> $2 = $3) ORDER BY order_key COLLATE \"C\" NULLS LAST, run_at, id LIMIT $4"))
+    Ok(sqlx::query_as::<_,JobRecord>(record!("WHERE job_type=$1 AND ($2::text IS NULL OR metadata ->> $2 = $3) ORDER BY order_key COLLATE \"C\" NULLS LAST, run_at, id LIMIT $4"))
         .bind(queue).bind(key).bind(value).bind(limit).fetch_all(conn).await?)
 }
 

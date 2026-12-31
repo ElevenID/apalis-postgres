@@ -68,6 +68,74 @@ mod claim_fencing_tests {
         }
     }
 
+    // Run with a fresh database owned by an ordinary role with no public
+    // schema privileges (DATABASE_URL). Also exercises setup idempotence.
+    #[tokio::test]
+    async fn restricted_install_and_metadata_roundtrip() {
+        let Ok(url) = std::env::var("APALIS_RESTRICTED_TEST_URL") else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        PostgresStorage::<()>::setup(&pool).await.unwrap();
+        PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let extensions: Vec<String> =
+            sqlx::query_scalar("SELECT extname FROM pg_extension ORDER BY extname")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(extensions, ["plpgsql"]);
+        let public_objects: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(public_objects, 0);
+        let name = format!("restricted-{}", ulid::Ulid::generate());
+        let worker = WorkerContext::new(&name);
+        let config = Config::default().queue(&name).batch_size(1);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO apalis.workers (id,worker_type,storage_name) VALUES ($1,$1,'postgres')",
+        )
+        .bind(&name)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let mut metadata = apalis_core::task::metadata::MetadataStore::new();
+        metadata.insert("tenant_id", "tenant-a").unwrap();
+        push_tasks(
+            &mut *tx,
+            &name,
+            vec![
+                TaskBuilder::new(vec![1])
+                    .run_at_timestamp(0)
+                    .with_metadata(metadata)
+                    .build(),
+            ],
+        )
+        .await
+        .unwrap();
+        let jobs = list_history(&mut *tx, &name, Some(("tenant_id", "tenant-a")), 1)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        let tasks = fetch_next(&mut *tx, &config, &worker).await.unwrap();
+        assert_eq!(tasks[0].metadata().get("tenant_id"), Some("tenant-a"));
+        let claim = claim(&tasks[0]);
+        assert_eq!(
+            lock_tasks(&mut *tx, &[claim.clone()], &name).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            handle_results(&mut *tx, &[result(&claim, 1)], &name)
+                .await
+                .unwrap(),
+            1
+        );
+        tx.rollback().await.unwrap();
+    }
+
     #[tokio::test]
     async fn stale_events_cannot_mutate_a_reclaimed_task() {
         let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())

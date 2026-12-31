@@ -350,3 +350,18 @@ terminal cleanup. Expiry cannot revoke bytes already read by a handler, so a
 handler must independently check time-sensitive domain policy before external
 side effects. Admin queries provide global-key lookup, exhausted failures,
 metadata-filtered history and terminal cleanup without exposing claim tokens.
+
+### Restricted PostgreSQL installations
+
+`PostgresStorage::setup` selects an extension-free baseline on a new database.
+The migration role needs permission to create the `apalis` schema (or ownership
+of that existing schema); it does not require CREATE on `public`, nor
+`pgcrypto` or `hstore`. PostgreSQL 13+ provides the required UUID function.
+
+Existing installations retain their historical migration checksums and receive
+a forward migration converting metadata from hstore to JSONB. Stop all old
+workers before upgrading; JSONB metadata is not compatible with old
+hstore-based binaries. Shared extensions are deliberately not removed.
+`migrations()` exposes the historical chain; `extension_free_migrations()`
+exposes the fresh baseline plus subsequent migrations. Prefer `setup` which
+selects the correct history automatically.
