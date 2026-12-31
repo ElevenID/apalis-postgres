@@ -39,6 +39,10 @@ pub struct Config {
     #[serde(default)]
     pub claim_timeout: Option<Duration>,
 
+    /// Optional exact partition filter; None consumes all partitions.
+    #[serde(default)]
+    pub partition: Option<String>,
+
     /// The queue from which jobs are consumed.
     pub queue: Queue,
 
@@ -61,6 +65,7 @@ impl Default for Config {
             heartbeat_interval: Duration::from_secs(30),
             missed_heartbeats: 10,
             claim_timeout: None,
+            partition: None,
             queue: Queue::from("default"),
             database_url: None,
             lock_tasks: true,
@@ -139,6 +144,13 @@ impl Config {
     #[must_use]
     pub fn claim_timeout(mut self, timeout: Duration) -> Self {
         self.claim_timeout = Some(timeout);
+        self
+    }
+
+    /// Restricts this worker to one exact partition.
+    #[must_use]
+    pub fn partition(mut self, partition: impl Into<String>) -> Self {
+        self.partition = Some(partition.into());
         self
     }
 

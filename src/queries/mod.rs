@@ -14,6 +14,7 @@ pub struct ClaimedTask {
 mod fetch_by_id;
 mod fetch_next;
 mod handle_result;
+mod job_admin;
 mod keep_alive;
 mod list_queues;
 mod list_tasks;
@@ -23,6 +24,7 @@ mod metrics;
 mod reenqueue_orphaned;
 mod register_worker;
 mod retry_exhausted;
+mod scrub_expired;
 mod wait_for;
 
 pub use crate::queries::{
@@ -32,6 +34,10 @@ pub use crate::queries::{
     register_worker::register_worker, retry_exhausted::retry_exhausted,
 };
 pub use crate::sink::push_tasks;
+pub use job_admin::{
+    JobRecord, claim_is_current, cleanup_terminal, find_global, list_exhausted, list_history,
+};
+pub use scrub_expired::scrub_expired;
 
 #[cfg(test)]
 mod claim_fencing_tests {
@@ -439,6 +445,102 @@ mod claim_fencing_tests {
             !retry_exhausted(&mut *tx, &queue, &second.task_id)
                 .await
                 .unwrap()
+        );
+        tx.rollback().await.unwrap();
+    }
+    #[tokio::test]
+    async fn partition_ordering_retention_and_admin() {
+        use crate::{DeliveryOptions, GlobalIdempotencyKey};
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let queue = format!("routing-{}", ulid::Ulid::generate());
+        let worker = WorkerContext::new(&queue);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO apalis.workers(id,worker_type,storage_name) VALUES($1,$1,'postgres')",
+        )
+        .bind(&queue)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let task = |key: &str, partition: &str, order: &str, expires_at_ms| {
+            TaskBuilder::new(key.as_bytes().to_vec())
+                .data(GlobalIdempotencyKey(format!("{queue}-{key}")))
+                .data(DeliveryOptions {
+                    partition: Some(partition.into()),
+                    order_key: Some(order.into()),
+                    expires_at_ms,
+                    expired_payload: Some(b"redacted".to_vec()),
+                })
+                .run_at_timestamp(0)
+                .max_attempts(1)
+                .build()
+        };
+        push_tasks(
+            &mut *tx,
+            &queue,
+            vec![
+                task("b", "p", "b", None),
+                task("a", "p", "a", None),
+                task("other", "q", "0", None),
+                task("expired", "p", "0", Some(1)),
+            ],
+        )
+        .await
+        .unwrap();
+        let expired = find_global(&mut *tx, &queue, &format!("{queue}-expired"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.job, b"redacted");
+        let config = Config::default().queue(&queue).partition("p").batch_size(2);
+        let fetched = fetch_next(&mut *tx, &config, &worker).await.unwrap();
+        assert_eq!(
+            fetched
+                .iter()
+                .map(|t| t.args.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"a".as_slice(), b"b".as_slice()]
+        );
+        let expired = find_global(&mut *tx, &queue, &format!("{queue}-expired"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.status, "Killed");
+        assert_eq!(expired.job, b"redacted");
+        assert!(
+            claim_is_current(&mut *tx, &queue, worker.name(), &claim(&fetched[0]))
+                .await
+                .unwrap()
+        );
+        let mut failure = result(&claim(&fetched[0]), 1);
+        failure.result.status = Status::Failed;
+        failure.result.result = Err("bad".into());
+        handle_results(&mut *tx, &[failure], &queue).await.unwrap();
+        assert!(
+            !claim_is_current(&mut *tx, &queue, worker.name(), &claim(&fetched[0]))
+                .await
+                .unwrap()
+        );
+        assert_eq!(list_exhausted(&mut *tx, &queue, 10).await.unwrap().len(), 1);
+        assert_eq!(
+            list_history(&mut *tx, &queue, None, 10)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+        let all = fetch_next(&mut *tx, &Config::default().queue(&queue), &worker)
+            .await
+            .unwrap();
+        assert_eq!(all[0].args, b"other");
+        assert_eq!(
+            cleanup_terminal(&mut *tx, &queue, 4_102_444_800_000)
+                .await
+                .unwrap(),
+            2
         );
         tx.rollback().await.unwrap();
     }

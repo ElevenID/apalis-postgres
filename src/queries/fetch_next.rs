@@ -39,13 +39,16 @@ where
     .execute(&mut *conn)
     .await?;
 
+    super::scrub_expired(&mut *conn, job_type, i64::from(buffer_size)).await?;
+
     sqlx::query_file_as!(
         PgTaskRow,
         "queries/task/fetch_next.sql",
         worker,
         job_type,
         buffer_size,
-        lease_ms
+        lease_ms,
+        config.partition.as_deref()
     )
     .fetch_all(conn)
     .await?

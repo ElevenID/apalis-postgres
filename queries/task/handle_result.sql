@@ -16,6 +16,7 @@ locked AS (
         AND jobs.claim_token = j.claim_token
         AND jobs.status IN ('Queued', 'Running')
         AND (jobs.claim_expires_at IS NULL OR jobs.claim_expires_at > clock_timestamp())
+    AND (jobs.expires_at IS NULL OR jobs.expires_at > clock_timestamp())
     ORDER BY jobs.id
     FOR UPDATE
 )
@@ -37,4 +38,5 @@ SET
 FROM j
 INNER JOIN locked ON locked.id = j.task_id
 WHERE jobs.id = locked.id AND jobs.claim_token = j.claim_token
-    AND (jobs.claim_expires_at IS NULL OR jobs.claim_expires_at > clock_timestamp());
+    AND (jobs.claim_expires_at IS NULL OR jobs.claim_expires_at > clock_timestamp())
+    AND (jobs.expires_at IS NULL OR jobs.expires_at > clock_timestamp());

@@ -7,7 +7,7 @@ use std::{
 use ulid::Ulid;
 
 use crate::{
-    GlobalIdempotencyKey, PgTask,
+    DeliveryOptions, GlobalIdempotencyKey, PgTask,
     backend::PostgresStorage,
     error::Error,
     timestamp::{RunAtMillis, Timestamp},
@@ -31,6 +31,10 @@ where
     let mut metadata = Vec::new();
     let mut idempotency_key: Vec<Option<String>> = Vec::new();
     let mut global_idempotency_keys: Vec<Option<String>> = Vec::new();
+    let mut partitions = Vec::<Option<String>>::new();
+    let mut order_keys = Vec::<Option<String>>::new();
+    let mut expires = Vec::<Option<i64>>::new();
+    let mut expired_payloads = Vec::<Option<Vec<u8>>>::new();
     let now = Timestamp::now();
     for task in buffer {
         ids.push(
@@ -68,6 +72,22 @@ where
                 .get::<GlobalIdempotencyKey>()
                 .map(|key| key.0.clone()),
         );
+        let options = task
+            .ctx()
+            .data()
+            .get::<DeliveryOptions>()
+            .cloned()
+            .unwrap_or_default();
+        if options
+            .expires_at_ms
+            .is_some_and(|ms| ms > 253_402_300_799_999)
+        {
+            return futures::future::ready(Err(Error::InvalidSchedule)).boxed();
+        }
+        partitions.push(options.partition);
+        order_keys.push(options.order_key);
+        expires.push(options.expires_at_ms.map(|ms| ms as i64));
+        expired_payloads.push(options.expired_payload);
         job_data.push(task.args);
     }
 
@@ -81,7 +101,11 @@ where
         &priorities,
         &metadata,
         &idempotency_key as &[Option<String>],
-        &global_idempotency_keys as &[Option<String>]
+        &global_idempotency_keys as &[Option<String>],
+        &partitions as &[Option<String>],
+        &order_keys as &[Option<String>],
+        &expires as &[Option<i64>],
+        &expired_payloads as &[Option<Vec<u8>>]
     )
     .execute(conn)
     .map_ok(|_| ())
