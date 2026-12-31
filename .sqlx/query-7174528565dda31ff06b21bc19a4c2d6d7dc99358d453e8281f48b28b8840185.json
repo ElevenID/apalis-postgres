@@ -139,12 +139,7 @@
       {
         "ordinal": 13,
         "name": "metadata",
-        "type_info": {
-          "Custom": {
-            "name": "hstore",
-            "kind": "Simple"
-          }
-        },
+        "type_info": "Jsonb",
         "origin": {
           "Table": {
             "table": "apalis.jobs",

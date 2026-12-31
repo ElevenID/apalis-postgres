@@ -103,7 +103,25 @@ impl PostgresStorage<()> {
     /// Returns an error if the migrations cannot be applied to the database.
     #[cfg(feature = "migrate")]
     pub async fn setup(pool: &PgPool) -> Result<(), Error> {
-        Self::migrations().run(pool).await.map_err(|r| {
+        // Preserve checksums for existing installations. The fresh baseline
+        // never creates extensions or objects outside the apalis schema.
+        let has_history: bool =
+            sqlx::query_scalar("SELECT to_regclass('apalis._sqlx_migrations') IS NOT NULL")
+                .fetch_one(pool)
+                .await?;
+        let historical: bool = if has_history {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM apalis._sqlx_migrations WHERE version < 20261019120001)",
+            ).fetch_one(pool).await?
+        } else {
+            false
+        };
+        let migrations = if historical {
+            Self::migrations()
+        } else {
+            Self::extension_free_migrations()
+        };
+        migrations.run(pool).await.map_err(|r| {
             use sqlx::migrate::MigrateError::VersionMismatch;
 
             if let VersionMismatch(20220530084123) = r {
@@ -121,7 +139,24 @@ impl PostgresStorage<()> {
         Ok(())
     }
 
-    /// Get postgres migrations without running them
+    /// Extension-free baseline and subsequent migrations for new installations.
+    #[cfg(feature = "migrate")]
+    pub fn extension_free_migrations() -> sqlx::migrate::Migrator {
+        let baseline = sqlx::migrate!("./baseline");
+        let history = Self::migrations();
+        let mut migrations = sqlx::migrate::Migrator::with_migrations(
+            baseline
+                .iter()
+                .chain(history.iter().filter(|m| m.version > 20261019120001))
+                .cloned()
+                .collect(),
+        );
+        migrations.create_schema("apalis");
+        migrations.dangerous_set_table_name("apalis._sqlx_migrations");
+        migrations
+    }
+
+    /// Get historical postgres migrations without running them
     #[cfg(feature = "migrate")]
     pub fn migrations() -> sqlx::migrate::Migrator {
         sqlx::migrate!("./migrations")

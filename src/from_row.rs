@@ -7,7 +7,6 @@ use apalis_core::task::{
     status::Status,
     task_id::{TaskId, TaskIdError::Decode},
 };
-use sqlx::postgres::types::PgHstore;
 use ulid::Ulid;
 
 use crate::{
@@ -32,7 +31,7 @@ pub struct PgTaskRow {
     pub done_at: Option<Timestamp>,
     pub priority: Option<i32>,
     pub idempotency_key: Option<String>,
-    pub metadata: Option<PgHstore>,
+    pub metadata: Option<serde_json::Value>,
     pub claim_token: Option<String>,
     pub global_idempotency_key: Option<String>,
     pub run_at_ms: Option<i64>,
@@ -85,10 +84,13 @@ impl TryInto<PgTask<Vec<u8>>> for PgTaskRow {
         .priority(self.priority.map(|v| v as usize).unwrap_or_default())
         .with_metadata(
             self.metadata
+                .map(serde_json::from_value::<HashMap<String, Option<String>>>)
+                .transpose()
+                .map_err(Error::JsonError)?
                 .map(|meta| {
                     meta.into_iter()
-                        .map(|(k, v)| (k, v.unwrap()))
-                        .collect::<HashMap<String, String>>()
+                        .filter_map(|(k, v)| v.map(|v| (k, v)))
+                        .collect()
                 })
                 .map(MetadataStore::from_map)
                 .unwrap_or_default(),

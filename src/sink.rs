@@ -1,5 +1,5 @@
 use futures::{FutureExt, Sink, TryFutureExt};
-use sqlx::{Executor, postgres::types::PgHstore};
+use sqlx::Executor;
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -57,14 +57,7 @@ where
         run_ats.push(run_at_ms as i64);
         priorities.push(task.priority().map(|f| f as i32).unwrap_or_default());
         max_attempts_vec.push(task.max_attempts().map(|f| f as i32).unwrap_or(25));
-        metadata.push(PgHstore(
-            task.metadata()
-                .clone()
-                .into_inner()
-                .into_iter()
-                .map(|(k, v)| (k, Some(v)))
-                .collect(),
-        ));
+        metadata.push(serde_json::json!(task.metadata().clone().into_inner()));
         idempotency_key.push(task.idempotency_key().map(|a| a.to_owned()));
         global_idempotency_keys.push(
             task.ctx()
