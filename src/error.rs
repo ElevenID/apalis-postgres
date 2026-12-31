@@ -26,6 +26,9 @@ pub enum Error {
     /// A claimed task was returned without its fencing token.
     #[error("Missing claim token")]
     MissingClaimToken,
+    /// A successor batch can only accompany successful parent completion.
+    #[error("Invalid workflow transition")]
+    InvalidWorkflowTransition,
     /// Claim timeout cannot be represented as a positive millisecond duration.
     #[error("Invalid claim timeout")]
     InvalidClaimTimeout,

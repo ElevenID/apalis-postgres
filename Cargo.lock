@@ -35,8 +35,7 @@ dependencies = [
 [[package]]
 name = "apalis-codec"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43b5ebc6a2f5731ca7004e5a62baa57549571ac17955800c71ee62cad23638cb"
+source = "git+https://github.com/ElevenID/apalis?rev=9b02357d115d1f3c4175fb7edab03cef1f7c6c75#9b02357d115d1f3c4175fb7edab03cef1f7c6c75"
 dependencies = [
  "apalis-core",
  "serde",
@@ -46,7 +45,7 @@ dependencies = [
 [[package]]
 name = "apalis-core"
 version = "1.5.0"
-source = "git+https://github.com/ElevenID/apalis.git?rev=38ffda5253dba1383300c0cf47a14e2e50413393#38ffda5253dba1383300c0cf47a14e2e50413393"
+source = "git+https://github.com/ElevenID/apalis?rev=9b02357d115d1f3c4175fb7edab03cef1f7c6c75#9b02357d115d1f3c4175fb7edab03cef1f7c6c75"
 dependencies = [
  "dashmap",
  "futures-channel",
@@ -93,8 +92,7 @@ dependencies = [
 [[package]]
 name = "apalis-workflow"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44554800d0689f0a0734d8be4a87271cc301eb464ab8675da06bba5d8f4b6a0d"
+source = "git+https://github.com/ElevenID/apalis?rev=9b02357d115d1f3c4175fb7edab03cef1f7c6c75#9b02357d115d1f3c4175fb7edab03cef1f7c6c75"
 dependencies = [
  "apalis-codec",
  "apalis-core",

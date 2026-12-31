@@ -101,8 +101,9 @@ mod tests {
         let pool = PgPool::connect(env::var("DATABASE_URL").unwrap().as_str())
             .await
             .unwrap();
+        let unique = format!("notify-{}", ulid::Ulid::generate());
         let config = Config::default()
-            .queue("test")
+            .queue(&unique)
             .persist_results(true)
             .lock_tasks(false)
             .batch_size(20);
@@ -123,7 +124,7 @@ mod tests {
             Ok(())
         }
 
-        let ctx = WorkerContext::new("rango-tango-2");
+        let ctx = WorkerContext::new(unique.as_str());
         let worker = WorkerBuilder::new(&ctx)
             .backend(backend)
             .build(send_reminder);
@@ -214,6 +215,7 @@ mod tests {
                 }
             })
             .and_then(|a: Vec<Summary>, worker: WorkerContext| async move {
+                assert!(!a.is_empty());
                 dbg!(&a);
                 worker.emit(format!("Generated {} summaries", a.len()));
                 worker.stop()
@@ -222,7 +224,10 @@ mod tests {
         let pool = PgPool::connect(env::var("DATABASE_URL").unwrap().as_str())
             .await
             .unwrap();
-        let config = Config::default().queue("test");
+        let unique = format!("workflow-{}", ulid::Ulid::generate());
+        let config = Config::default()
+            .queue(&unique)
+            .heartbeat_interval(std::time::Duration::from_secs(2));
         let mut backend = PostgresStorage::new(&pool)
             .with_config(config)
             .with_pubsub();
@@ -232,28 +237,35 @@ mod tests {
         };
         backend.push(input).await.unwrap();
 
-        let worker = WorkerBuilder::new("rango-tango")
+        let worker = WorkerBuilder::new(unique.as_str())
             .backend(backend)
             .data(PipelineConfig {
                 min_confidence: 0.8,
                 enable_sentiment: true,
             })
-            .on_event(|ctx, ev| match ev {
+            .on_event(|_ctx, ev| match ev {
                 Event::Custom(msg) => {
                     if let Some(m) = msg.downcast_ref::<String>() {
                         println!("Custom Message: {m}");
                     }
                 }
-                Event::Error(_) => {
-                    println!("On Error = {ev:?}");
-                    ctx.stop().unwrap();
+                Event::Error(err)
+                    if err
+                        .downcast_ref::<apalis_core::error::RetryAfterError>()
+                        .is_some() =>
+                {
+                    println!("Dependency pending: {err}");
                 }
+                Event::Error(_) => panic!("workflow worker failed: {ev:?}"),
                 _ => {
                     println!("On Event = {ev:?}");
                 }
             })
             .build(workflow);
-        worker.run().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(45), worker.run())
+            .await
+            .expect("workflow must complete")
+            .unwrap();
     }
 
     #[tokio::test]

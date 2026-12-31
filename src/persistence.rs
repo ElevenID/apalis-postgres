@@ -4,7 +4,8 @@ use std::{
 };
 
 use apalis_core::{
-    backend::persistence::{ClaimToken, Persistence, TaskEvent},
+    backend::persistence::{ClaimToken, DeferredCompletion, DeferredTask, Persistence, TaskEvent},
+    task::status::Status,
     worker::context::WorkerContext,
 };
 use serde_json::Value;
@@ -77,8 +78,16 @@ impl Persistence for SqlxPersistence {
     }
     async fn fetch_next(&mut self, worker: &WorkerContext) -> Result<Vec<PgTask>, Error> {
         let mut tx = self.pool.begin().await?;
-        let res = fetch_next(&mut *tx, &self.config, worker).await?;
+        let mut res = fetch_next(&mut *tx, &self.config, worker).await?;
         tx.commit().await?;
+        if self.config.persist_results {
+            for task in &mut res {
+                // A new buffer for every claimed task, never for a whole worker.
+                let pending = DeferredCompletion::default();
+                task.inject_data(pending.stager(|bytes: Vec<u8>| Ok(bytes)));
+                task.inject_data(pending);
+            }
+        }
         Ok(res)
     }
 
@@ -90,6 +99,7 @@ impl Persistence for SqlxPersistence {
         let pool = &self.pool;
         let mut locks = Vec::new();
         let mut acknowledgements = Vec::new();
+        let mut transitions = Vec::new();
         for event in messages {
             match event {
                 TaskEvent::LockClaimed {
@@ -106,17 +116,34 @@ impl Persistence for SqlxPersistence {
                     result,
                     claim_token,
                 }),
+                TaskEvent::CompleteClaimedWithSuccessors {
+                    result,
+                    claim_token,
+                    successors,
+                } => {
+                    if result.status != Status::Done || result.result.is_err() {
+                        return Err(Error::InvalidWorkflowTransition);
+                    }
+                    transitions.push((
+                        ClaimedResult {
+                            result,
+                            claim_token,
+                        },
+                        successors,
+                    ));
+                }
                 TaskEvent::Lock { .. } | TaskEvent::Complete(_) => {
                     return Err(Error::MissingClaimToken);
                 }
                 _ => {}
             }
         }
-        if locks.is_empty() && acknowledgements.is_empty() {
+        if locks.is_empty() && acknowledgements.is_empty() && transitions.is_empty() {
             return Ok(());
         }
         let acknowledged: HashSet<_> = acknowledgements
             .iter()
+            .chain(transitions.iter().map(|(ack, _)| ack))
             .map(|ack| ClaimedTask {
                 task_id: ack.result.task_id.clone(),
                 claim_token: ack.claim_token.clone(),
@@ -124,6 +151,33 @@ impl Persistence for SqlxPersistence {
             .collect();
         locks.retain(|claim| !acknowledged.contains(claim));
         let mut tx = pool.begin().await?;
+        for (ack, successors) in transitions {
+            let queue = self.config.queue.as_ref();
+            let claim = ClaimedTask {
+                task_id: ack.result.task_id.clone(),
+                claim_token: ack.claim_token.clone(),
+            };
+            if !queries::claim_is_current(&mut *tx, queue, worker.name(), &claim).await? {
+                continue;
+            }
+            // The fenced UPDATE locks the parent. If a competing claimant won
+            // between the read and update, affected rows is zero and no children
+            // are written. Any enqueue failure rolls back the entire transaction.
+            if queries::handle_results(&mut *tx, &[ack], worker.name()).await? == 1 {
+                let tasks = successors
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mut successor): (usize, DeferredTask)| {
+                        if successor.idempotency_key.is_none() {
+                            successor.idempotency_key =
+                                Some(format!("apalis.workflow/{}/{index}", claim.task_id));
+                        }
+                        successor.into_task()
+                    })
+                    .collect();
+                push_tasks(&mut *tx, queue, tasks).await?;
+            }
+        }
         if !acknowledgements.is_empty() {
             queries::handle_results(&mut *tx, &acknowledgements, worker.name()).await?;
         }
@@ -168,5 +222,169 @@ impl Persistence for SqlxPersistence {
         push_tasks(&mut *tx, queue, tasks).await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod workflow_transition_tests {
+    use super::*;
+    use apalis_core::{
+        backend::TaskResult,
+        task::{builder::TaskBuilder, metadata::MetadataStore, task_id::TaskId},
+    };
+
+    fn child() -> DeferredTask {
+        DeferredTask {
+            task_id: TaskId::from_ulid(ulid::Ulid::generate()),
+            args: b"123".to_vec(),
+            metadata: MetadataStore::new(),
+            run_at: Some(0),
+            max_attempts: Some(3),
+            priority: None,
+            idempotency_key: None,
+        }
+    }
+
+    fn transition(parent: &PgTask, successors: Vec<DeferredTask>) -> TaskEvent<Value> {
+        TaskEvent::CompleteClaimedWithSuccessors {
+            result: TaskResult {
+                task_id: parent.task_id().unwrap().clone(),
+                attempt: parent.attempt() + 1,
+                status: Status::Done,
+                result: Ok(Value::Null),
+            },
+            claim_token: parent.data().get::<ClaimToken>().unwrap().clone(),
+            successors,
+        }
+    }
+
+    async fn status(pool: &PgPool, task_id: &TaskId) -> Option<String> {
+        sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id=$1")
+            .bind(task_id.to_string())
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn atomic_successors_reject_stale_and_rollback_partial_fanout() {
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        crate::PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let queue = format!("workflow-transition-{}", ulid::Ulid::generate());
+        let worker = WorkerContext::new(&queue);
+        let mut backend = SqlxPersistence {
+            pool: pool.clone(),
+            config: Config::default().queue(&queue).batch_size(1),
+        };
+        backend.register(&worker).await.unwrap();
+        let parent_id = TaskId::from_ulid(ulid::Ulid::generate());
+        backend
+            .push_tasks(vec![
+                TaskBuilder::new(b"0".to_vec())
+                    .task_id(parent_id.clone())
+                    .run_at_timestamp(0)
+                    .build(),
+            ])
+            .await
+            .unwrap();
+        let first = backend.fetch_next(&worker).await.unwrap().pop().unwrap();
+        backend
+            .reenqueue_abandoned(vec![first.clone()], &worker)
+            .await
+            .unwrap();
+        let current = backend.fetch_next(&worker).await.unwrap().pop().unwrap();
+        let stale_child = child();
+        backend
+            .handle_events(vec![transition(&first, vec![stale_child.clone()])], &worker)
+            .await
+            .unwrap();
+        assert_eq!(status(&pool, &stale_child.task_id).await, None);
+
+        // Force a failure in the multi-row child insert, after the fenced parent
+        // UPDATE. Parent and first child must roll back together.
+        let first_child = child();
+        let mut collision = child();
+        collision.task_id = parent_id.clone();
+        assert!(
+            backend
+                .handle_events(
+                    vec![transition(&current, vec![first_child.clone(), collision])],
+                    &worker
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(status(&pool, &parent_id).await.as_deref(), Some("Queued"));
+        assert_eq!(status(&pool, &first_child.task_id).await, None);
+
+        let second_child = child();
+        let event = transition(&current, vec![first_child.clone(), second_child.clone()]);
+        backend
+            .handle_events(vec![event.clone()], &worker)
+            .await
+            .unwrap();
+        // Replaying an acknowledged event is harmless, even with different children.
+        backend
+            .handle_events(
+                vec![event, transition(&current, vec![stale_child.clone()])],
+                &worker,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status(&pool, &parent_id).await.as_deref(), Some("Done"));
+        assert_eq!(
+            status(&pool, &first_child.task_id).await.as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            status(&pool, &second_child.task_id).await.as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(status(&pool, &stale_child.task_id).await, None);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM apalis.jobs WHERE job_type=$1 AND idempotency_key LIKE 'apalis.workflow/%'")
+            .bind(&queue).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn expired_parent_cannot_release_successors() {
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        crate::PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let queue = format!("expired-workflow-{}", ulid::Ulid::generate());
+        let worker = WorkerContext::new(&queue);
+        let mut backend = SqlxPersistence {
+            pool: pool.clone(),
+            config: Config::default().queue(&queue).batch_size(1),
+        };
+        backend.register(&worker).await.unwrap();
+        let parent_id = TaskId::from_ulid(ulid::Ulid::generate());
+        backend
+            .push_tasks(vec![
+                TaskBuilder::new(b"0".to_vec())
+                    .task_id(parent_id.clone())
+                    .run_at_timestamp(0)
+                    .build(),
+            ])
+            .await
+            .unwrap();
+        let parent = backend.fetch_next(&worker).await.unwrap().pop().unwrap();
+        sqlx::query(
+            "UPDATE apalis.jobs SET expires_at=clock_timestamp() - interval '1 second' WHERE id=$1",
+        )
+        .bind(parent_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let successor = child();
+        backend
+            .handle_events(vec![transition(&parent, vec![successor.clone()])], &worker)
+            .await
+            .unwrap();
+        assert_eq!(status(&pool, &successor.task_id).await, None);
+        assert_ne!(status(&pool, &parent_id).await.as_deref(), Some("Done"));
     }
 }
