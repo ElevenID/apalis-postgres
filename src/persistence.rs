@@ -23,6 +23,53 @@ use crate::{
     timestamp::Timestamp,
 };
 
+/// Stage a successful parent acknowledgement and its successors in the caller's transaction.
+///
+/// Returns false for a lost claim or a mismatched worker or queue. Only apply
+/// domain writes after true, then commit the outer transaction. Roll it back
+/// if the domain update fails. An empty successor list ends the workflow.
+/// This does not make external side effects transactional.
+pub async fn complete_workflow_step(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    queue: &str,
+    worker: &str,
+    ack: ClaimedResult,
+    successors: Vec<DeferredTask>,
+) -> Result<bool, Error> {
+    if ack.result.status != Status::Done || ack.result.result.is_err() {
+        return Err(Error::InvalidWorkflowTransition);
+    }
+    let claim = ClaimedTask {
+        task_id: ack.result.task_id.clone(),
+        claim_token: ack.claim_token.clone(),
+    };
+    if !queries::claim_is_current(&mut **tx, queue, worker, &claim).await? {
+        return Ok(false);
+    }
+    let tasks = successors
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut successor)| {
+            successor
+                .idempotency_key
+                .get_or_insert_with(|| format!("apalis.workflow/{}/{index}", claim.task_id));
+            successor.into_task()
+        })
+        .collect::<Vec<_>>();
+    // A savepoint also rolls back the ACK on client-side encoding errors.
+    use sqlx::Acquire;
+    let mut step = tx.begin().await?;
+    if queries::handle_results(&mut *step, &[ack], worker).await? != 1 {
+        step.rollback().await?;
+        return Ok(false);
+    }
+    if !tasks.is_empty() {
+        push_tasks(&mut *step, queue, tasks).await?;
+    }
+    step.commit().await?;
+    Ok(true)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SqlxPersistence {
     pub(crate) pool: PgPool,
@@ -121,9 +168,6 @@ impl Persistence for SqlxPersistence {
                     claim_token,
                     successors,
                 } => {
-                    if result.status != Status::Done || result.result.is_err() {
-                        return Err(Error::InvalidWorkflowTransition);
-                    }
                     transitions.push((
                         ClaimedResult {
                             result,
@@ -152,31 +196,14 @@ impl Persistence for SqlxPersistence {
         locks.retain(|claim| !acknowledged.contains(claim));
         let mut tx = pool.begin().await?;
         for (ack, successors) in transitions {
-            let queue = self.config.queue.as_ref();
-            let claim = ClaimedTask {
-                task_id: ack.result.task_id.clone(),
-                claim_token: ack.claim_token.clone(),
-            };
-            if !queries::claim_is_current(&mut *tx, queue, worker.name(), &claim).await? {
-                continue;
-            }
-            // The fenced UPDATE locks the parent. If a competing claimant won
-            // between the read and update, affected rows is zero and no children
-            // are written. Any enqueue failure rolls back the entire transaction.
-            if queries::handle_results(&mut *tx, &[ack], worker.name()).await? == 1 {
-                let tasks = successors
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, mut successor): (usize, DeferredTask)| {
-                        if successor.idempotency_key.is_none() {
-                            successor.idempotency_key =
-                                Some(format!("apalis.workflow/{}/{index}", claim.task_id));
-                        }
-                        successor.into_task()
-                    })
-                    .collect();
-                push_tasks(&mut *tx, queue, tasks).await?;
-            }
+            complete_workflow_step(
+                &mut tx,
+                self.config.queue.as_ref(),
+                worker.name(),
+                ack,
+                successors,
+            )
+            .await?;
         }
         if !acknowledgements.is_empty() {
             queries::handle_results(&mut *tx, &acknowledgements, worker.name()).await?;
@@ -316,6 +343,52 @@ mod workflow_transition_tests {
                 .await
                 .is_err()
         );
+        assert_eq!(status(&pool, &parent_id).await.as_deref(), Some("Queued"));
+        assert_eq!(status(&pool, &first_child.task_id).await, None);
+
+        // The caller may reject a domain transition after the native writes.
+        let TaskEvent::CompleteClaimedWithSuccessors {
+            result,
+            claim_token,
+            successors,
+        } = transition(&current, vec![first_child.clone()])
+        else {
+            unreachable!()
+        };
+        let ack = ClaimedResult {
+            result,
+            claim_token,
+        };
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            !complete_workflow_step(
+                &mut tx,
+                "wrong",
+                worker.name(),
+                ack.clone(),
+                successors.clone()
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !complete_workflow_step(&mut tx, &queue, "wrong", ack.clone(), successors.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            complete_workflow_step(&mut tx, &queue, worker.name(), ack, successors)
+                .await
+                .unwrap()
+        );
+        let staged: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM apalis.jobs WHERE id=$1 AND status='Pending'")
+                .bind(first_child.task_id.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(staged, 1);
+        tx.rollback().await.unwrap();
         assert_eq!(status(&pool, &parent_id).await.as_deref(), Some("Queued"));
         assert_eq!(status(&pool, &first_child.task_id).await, None);
 
