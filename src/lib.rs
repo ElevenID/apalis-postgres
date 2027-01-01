@@ -24,6 +24,7 @@ mod timestamp;
 
 pub use config::Config;
 pub use error::Error;
+pub use persistence::complete_workflow_step;
 pub use pubsub::{InsertEvent, Pubsub};
 pub use timestamp::RunAtMillis;
 
