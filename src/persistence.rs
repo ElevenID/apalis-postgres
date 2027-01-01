@@ -419,6 +419,74 @@ mod workflow_transition_tests {
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM apalis.jobs WHERE job_type=$1 AND idempotency_key LIKE 'apalis.workflow/%'")
             .bind(&queue).fetch_one(&pool).await.unwrap();
         assert_eq!(count, 2);
+
+        // A terminal step has no successors. Rejecting its domain receipt
+        // restores the claim so the same result can be committed once.
+        let last = backend.fetch_next(&worker).await.unwrap().pop().unwrap();
+        let TaskEvent::CompleteClaimedWithSuccessors {
+            result,
+            claim_token,
+            ..
+        } = transition(&last, vec![])
+        else {
+            unreachable!()
+        };
+        let terminal = ClaimedResult {
+            result,
+            claim_token,
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE workflow_receipt (id text PRIMARY KEY, accepted bool NOT NULL CHECK (accepted))")
+            .execute(&mut *conn).await.unwrap();
+        use sqlx::Acquire;
+        for accepted in [false, true] {
+            let mut tx = conn.begin().await.unwrap();
+            assert!(
+                complete_workflow_step(&mut tx, &queue, worker.name(), terminal.clone(), vec![])
+                    .await
+                    .unwrap()
+            );
+            let receipt = sqlx::query("INSERT INTO workflow_receipt VALUES ($1,$2)")
+                .bind(terminal.result.task_id.to_string())
+                .bind(accepted)
+                .execute(&mut *tx)
+                .await;
+            if accepted {
+                receipt.unwrap();
+                tx.commit().await.unwrap();
+            } else {
+                assert_eq!(
+                    receipt
+                        .unwrap_err()
+                        .as_database_error()
+                        .unwrap()
+                        .code()
+                        .as_deref(),
+                    Some("23514")
+                );
+                tx.rollback().await.unwrap();
+            }
+        }
+        let mut tx = conn.begin().await.unwrap();
+        assert!(
+            !complete_workflow_step(&mut tx, &queue, worker.name(), terminal.clone(), vec![])
+                .await
+                .unwrap()
+        );
+        tx.rollback().await.unwrap();
+        let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM workflow_receipt")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(receipts, 1);
+        assert_eq!(
+            status(&pool, &terminal.result.task_id).await.as_deref(),
+            Some("Done")
+        );
+        sqlx::query("DROP TABLE pg_temp.workflow_receipt")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
