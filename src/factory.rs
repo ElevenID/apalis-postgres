@@ -264,6 +264,7 @@ mod tests {
         let pool = PgPool::connect(std::env::var("DATABASE_URL").unwrap().as_str())
             .await
             .unwrap();
+        crate::PostgresStorage::<()>::setup(&pool).await.unwrap();
         let mut store = PostgresStorageFactory::new(pool);
 
         let mut map_store = store.create().unwrap();
