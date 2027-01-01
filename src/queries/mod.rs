@@ -124,7 +124,9 @@ mod claim_fencing_tests {
         assert_eq!(tasks[0].metadata().get("tenant_id"), Some("tenant-a"));
         let claim = claim(&tasks[0]);
         assert_eq!(
-            lock_tasks(&mut *tx, &[claim.clone()], &name).await.unwrap(),
+            lock_tasks(&mut *tx, std::slice::from_ref(&claim), &name)
+                .await
+                .unwrap(),
             1
         );
         assert_eq!(
@@ -285,7 +287,7 @@ mod claim_fencing_tests {
         sqlx::query("UPDATE apalis.jobs SET claim_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
             .bind(one.task_id.to_string()).execute(&mut *conn).await.unwrap();
         assert_eq!(
-            lock_tasks(&mut *conn, &[one.clone()], first_worker.name())
+            lock_tasks(&mut *conn, std::slice::from_ref(&one), first_worker.name())
                 .await
                 .unwrap(),
             0
