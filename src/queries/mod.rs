@@ -35,7 +35,8 @@ pub use crate::queries::{
 };
 pub use crate::sink::push_tasks;
 pub use job_admin::{
-    JobRecord, claim_is_current, cleanup_terminal, find_global, list_exhausted, list_history,
+    JobRecord, claim_is_current, cleanup_terminal, defer_claim, find_global, list_exhausted,
+    list_history,
 };
 pub use scrub_expired::scrub_expired;
 
@@ -124,7 +125,9 @@ mod claim_fencing_tests {
         assert_eq!(tasks[0].metadata().get("tenant_id"), Some("tenant-a"));
         let claim = claim(&tasks[0]);
         assert_eq!(
-            lock_tasks(&mut *tx, &[claim.clone()], &name).await.unwrap(),
+            lock_tasks(&mut *tx, std::slice::from_ref(&claim), &name)
+                .await
+                .unwrap(),
             1
         );
         assert_eq!(
@@ -233,6 +236,159 @@ mod claim_fencing_tests {
         assert_eq!(state, ("Done".into(), None, 2));
         tx.rollback().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn claim_deferral_preserves_attempt_budget_and_rejects_stale_claims() {
+        use std::time::Duration;
+        let Ok(url) =
+            std::env::var("APALIS_RESTRICTED_TEST_URL").or_else(|_| std::env::var("DATABASE_URL"))
+        else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        PostgresStorage::<()>::setup(&pool).await.unwrap();
+        let queue = format!("deferral-{}", ulid::Ulid::generate());
+        let worker = WorkerContext::new(&queue);
+        let config = Config::default().queue(&queue).batch_size(1);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO apalis.workers (id,worker_type,storage_name) VALUES ($1,$1,'postgres')",
+        )
+        .bind(&queue)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        push_tasks(
+            &mut *tx,
+            &queue,
+            vec![
+                TaskBuilder::new(vec![1])
+                    .run_at_timestamp(0)
+                    .max_attempts(1)
+                    .build(),
+            ],
+        )
+        .await
+        .unwrap();
+        let first = claim(&fetch_next(&mut *tx, &config, &worker).await.unwrap()[0]);
+        let delay = Duration::from_secs(30);
+        assert!(matches!(
+            defer_claim(&mut *tx, &queue, &queue, &first, Duration::ZERO).await,
+            Err(crate::Error::InvalidDeferralDelay)
+        ));
+        assert!(
+            !defer_claim(&mut *tx, "foreign-queue", &queue, &first, delay)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !defer_claim(&mut *tx, &queue, "foreign-worker", &first, delay)
+                .await
+                .unwrap()
+        );
+        sqlx::query("SAVEPOINT domain_write")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            defer_claim(&mut *tx, &queue, &queue, &first, delay)
+                .await
+                .unwrap()
+        );
+        sqlx::query("ROLLBACK TO SAVEPOINT domain_write")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            claim_is_current(&mut *tx, &queue, &queue, &first)
+                .await
+                .unwrap()
+        );
+        assert!(
+            defer_claim(&mut *tx, &queue, &queue, &first, delay)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !defer_claim(&mut *tx, &queue, &queue, &first, delay)
+                .await
+                .unwrap()
+        );
+        let pending: (String, i32, i32, Vec<u8>, bool, bool) = sqlx::query_as(
+            "SELECT status,attempts,max_attempts,job,claim_token IS NULL,
+                    run_at>clock_timestamp()+interval '20 seconds'
+             FROM apalis.jobs WHERE id=$1",
+        )
+        .bind(first.task_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(pending, ("Pending".into(), 0, 1, vec![1], true, true));
+        assert!(
+            fetch_next(&mut *tx, &config, &worker)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Advance the stored due time deterministically rather than sleep.
+        sqlx::query(
+            "UPDATE apalis.jobs SET run_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+        )
+        .bind(first.task_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let second = claim(&fetch_next(&mut *tx, &config, &worker).await.unwrap()[0]);
+        assert_eq!(first.task_id, second.task_id);
+        assert_ne!(first.claim_token, second.claim_token);
+        assert!(
+            !defer_claim(&mut *tx, &queue, &queue, &first, delay)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            handle_results(&mut *tx, &[result(&first, 1)], &queue)
+                .await
+                .unwrap(),
+            0
+        );
+        sqlx::query(
+            "UPDATE apalis.jobs SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+        )
+        .bind(second.task_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            !defer_claim(&mut *tx, &queue, &queue, &second, delay)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE apalis.jobs SET expires_at=NULL,claim_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+            .bind(second.task_id.to_string()).execute(&mut *tx).await.unwrap();
+        assert!(
+            !defer_claim(&mut *tx, &queue, &queue, &second, delay)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE apalis.jobs SET claim_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1")
+            .bind(second.task_id.to_string()).execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            handle_results(&mut *tx, &[result(&second, 1)], &queue)
+                .await
+                .unwrap(),
+            1
+        );
+        let done: (String, i32) =
+            sqlx::query_as("SELECT status,attempts FROM apalis.jobs WHERE id=$1")
+                .bind(second.task_id.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(done, ("Done".into(), 1));
+        tx.rollback().await.unwrap();
+    }
+
     #[tokio::test]
     async fn concurrent_claims_and_individual_deadlines() {
         use std::time::Duration;
@@ -285,7 +441,7 @@ mod claim_fencing_tests {
         sqlx::query("UPDATE apalis.jobs SET claim_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
             .bind(one.task_id.to_string()).execute(&mut *conn).await.unwrap();
         assert_eq!(
-            lock_tasks(&mut *conn, &[one.clone()], first_worker.name())
+            lock_tasks(&mut *conn, std::slice::from_ref(&one), first_worker.name())
                 .await
                 .unwrap(),
             0
